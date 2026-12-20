@@ -152,12 +152,13 @@ Declaration order top-to-bottom **is** execution order at request time (evaluati
 |---|---|---|
 | 1 (outermost) | `@Cors(...)`, `@Response(...)` | Preflight handling; content-type/header normalization on **every** response path, including errors |
 | 2 | `@DBClient()`, `@APIExternalConnectorClient()` (or combined `@Clients({...})`) | Lazy dependency injection into `ctx.clients` |
-| 3 | `@Auth(...)`, `@RateLimit(...)` | Identity verification, then quota enforcement |
+| 3 | `@Auth(...)`, custom **precondition** rule decorators (§4.4), `@RateLimit(...)` | Identity verification, then custom prerequisites, then quota enforcement |
 | 4 (innermost) | `@Route(...)`/`@OpenAPIDescriptor(...)` (metadata), `@RequestPayload(...)` | Route/OpenAPI metadata; AJV validation **before** business logic |
 
 Rules:
 
 * `@Auth` MUST be declared above (execute before) `@RateLimit` in group 3.
+* Custom precondition decorators (§4.4) MUST execute after `@Auth` (identity known) and after clients are injected (rules typically need `ctx.clients`), and MUST execute before `@RateLimit` (quota counts only admissible requests) and before `@RequestPayload`.
 * `@RequestPayload` MUST be the innermost behavioral decorator: schema validation MUST complete before the handler body runs.
 * Invalid combined syntax (`@DBClient() | @APIExternalConnectorClient()`) MUST NOT be generated; use stacked decorators or one composable `@Clients({ db: true, external: true })`.
 * Decorator names MUST be PascalCase (`@Auth`, not `@auth`); the response decorator MUST be exported as `ResponseFormatDecorator` internally and aliased to `Response` only at the barrel, to avoid shadowing the global `Response` in implementation files.
@@ -185,6 +186,7 @@ functions/
     index.ts  types.ts  metadata.ts
     cors.ts  response.ts  clients.ts  auth.ts  rate-limit.ts
     request-payload.ts  route.ts  openapi-descriptor.ts
+    <custom-rule>.ts            # project rule decorators per §4.4 (barrel-exported)
   controllers/
     <name>.controller.ts        # pure business logic inside handle(ctx)
   schemas/
@@ -192,6 +194,36 @@ functions/
   entrypoints/                  # runtime adapters (§6.1): worker.ts | lambda.ts | deno.ts | node.ts
   openapi/
     generate.ts                 # metadata → OpenAPI document (§5)
+```
+
+### 4.4 Custom rule decorators (extension protocol, normative)
+
+Projects MAY define custom rule decorators (e.g. `@RequiresPayment(...)` on an appointment-scheduling endpoint: verify a payment signal exists/completed before the handler runs). Custom rules are first-class pipeline members, not ad-hoc wrappers:
+
+* **Authoring contract.** Each custom rule MUST live in `functions/shared/decorators/<name>.ts` (one decorator per file), implement the typed TC39 method-decorator contract, be PascalCase, be re-exported from the barrel, and MUST NOT keep cross-request mutable global state. Rule logic MUST live in the decorator (or a factory port it calls) — handlers MUST NOT re-implement rule checks inline.
+* **Declared order.** Every custom rule MUST declare its canonical group (§4.1). Precondition rules belong to group 3b: after `@Auth` and client injection (rules typically read `ctx.clients`), before `@RateLimit` and `@RequestPayload`. A rule needing no clients/identity MAY sit elsewhere only by `ADR-###` with ordering tests. Canonical groups MUST NOT be reordered by custom rules.
+* **Outcome taxonomy (normative).** A rule MUST resolve to exactly one outcome per request:
+
+  | Outcome | Meaning | Synchronous mapping (default) | Deferred mapping (`onPending: 'defer'`) |
+  |---|---|---|---|
+  | `pass` | Prerequisite satisfied | proceed to next decorator/handler | proceed |
+  | `pending` | Prerequisite signal not yet complete (e.g. payment still in authorization) | `428` envelope, `code: 'prerequisite_pending'` | enqueue/defer work as a blocked event (PDBEv1-style dependency: predecessor signal → dependent event), return `202` with the deferred event/correlation id; handler MUST NOT execute synchronously |
+  | `rejected` | Prerequisite terminally unmet/failed (e.g. payment failed/absent) | `409` envelope, `code: 'prerequisite_failed'` | dependent event dead-letters with `prerequisite_failed` (§5.2 of PDBEv1 pattern); no handler execution |
+  | `error` | Rule infrastructure failure (client/store unreachable) | `503`-class envelope, `code: 'prerequisite_unknown'`, retryable by client; MUST NOT be conflated with `pending` or `rejected` | event returns to retry path with backoff; attempts semantics per kind config |
+
+* **Metadata & OpenAPI.** Every custom rule MUST record its contract in metadata (`meta.custom.<name>`: requirement description, signal/event kind it waits on, `onPending` mode) so the generator emits it as an OpenAPI extension (`x-<name>` prerequisite) and, where it implies responses, the corresponding `202`/`409`/`428` responses. Undocumented behavioral decorators are forbidden: if it changes behavior, it MUST appear in metadata.
+* **Tests (mandatory).** Each custom rule MUST ship mock-context tests for all four outcomes, plus ordering tests against `@Auth` and client injection (rule sees populated `ctx.user`/`ctx.clients`; downstream decorators do not run on `pending`/`rejected`).
+* **Bridge to event engines.** When the target system includes a database event engine (e.g. PDBEv1), `onPending: 'defer'` MUST create the dependent event with a prerequisite edge on the awaited signal — the decorator MUST NOT poll in-request loops waiting for prerequisites.
+
+Example (illustrative shape):
+
+```ts
+@Clients({ db: true })
+@Auth({ role: 'member', layer: 'app' })
+@RequiresPayment({ signal: 'payment.completed', key: (ctx) => ctx.body?.paymentId, onPending: 'defer' })
+@RateLimit({ kind: 'user', endpoint: 'appointments.create', maxCalls: 30 })
+@RequestPayload({ schema: 'appointment.create', transport: 'json' })
+async handle(ctx: RequestContext): Promise<Response> { /* schedule — only reached when rule passed or deferred */ }
 ```
 
 ---
@@ -203,7 +235,7 @@ Route/auth/quota/schema documentation MUST be inspectable **without executing ha
 * Decorators MUST record metadata through the shared registry from `metadata.ts`: a `WeakMap` keyed by owner (class) → method key → `RouteOpenAPIMeta`, merged (never clobbered) across stacked decorators. The registry MUST also mirror into `Symbol.metadata` when the toolchain/runtime provides it, via the decorator-context metadata object where available.
 * The reference snippet's `patchRouteMeta` (fresh object per call) MUST NOT be copied verbatim; the generated registry MUST accumulate per-method patches idempotently regardless of decorator evaluation order.
 * `readMetadataRoutes` (or `getControllerOpenAPIMeta`) MUST return one entry per decorated method with `methodName`, `route`, `cors`, `response`, `auth`, `rateLimit`, `payload`, `summary`, `description`, `tags` as declared.
-* The OpenAPI generator (`functions/openapi/generate.ts`) MUST emit a valid OpenAPI 3.1 document: paths from `@Route`, `security` from `@Auth` roles, request bodies from the AJV schemas, `429` responses from `@RateLimit`, response content types from `@Response`. CI MUST regenerate the spec and fail on drift (`openapi.json` committed in sync).
+* The OpenAPI generator (`functions/openapi/generate.ts`) MUST emit a valid OpenAPI 3.1 document: paths from `@Route`, `security` from `@Auth` roles, request bodies from the AJV schemas, `429` responses from `@RateLimit`, response content types from `@Response`, and custom-rule prerequisites as `x-<name>` extensions with their `202`/`409`/`428` responses (§4.4). CI MUST regenerate the spec and fail on drift (`openapi.json` committed in sync).
 
 ---
 
@@ -392,7 +424,7 @@ Each stage MUST follow this structure:
 * Map ≥3 hypotheses with numeric thresholds, measurement methods, and pivots — e.g. bundle size incl. AJV ≤ budget, cold start ≤ target ms, per-request CPU ≤ runtime limit. Each MUST have an ID (`DEC-###`), threshold, method, fallback.
 
 **`STAGE-600` — BUILD_MEASURE_SIMULATION**
-* Run the mock-context suite: ordering (401-before-429, 422-before-handler, preflight short-circuit), laziness (no client factory on early exits), metadata/OpenAPI golden output.
+* Run the mock-context suite: ordering (401-before-429, 422-before-handler, preflight short-circuit), laziness (no client factory on early exits), metadata/OpenAPI golden output, and — for every custom rule (§4.4) — all four outcome cases (`pass`/`pending`/`rejected`/`error`) plus deferred-mode enqueue assertions.
 * Simulate ≥3 traffic/auth scenarios; if a budget or ordering invariant breaches, run up to 3 Lean pivots (adapter swap, store swap, toolchain path) as `ADR-###` entries.
 * Output `PERSEVERE`, `PIVOT`, or `BURNOUT-000` with evidence. For `REFACTOR`, this stage additionally runs the §8.2 parity gates.
 
@@ -457,6 +489,7 @@ Before emitting `STAGE-999`, the engine MUST verify:
 - [ ] `SPEC-SNAPSHOT` recorded (URLs, UTC, HTTP status, SHA-256) or honestly `UNVERIFIED`; exact resolved versions pinned in `package-lock.json` (no `@latest`/`^`/`~` for toolchain packages).
 - [ ] §3.3 probe passed on the declared runtime (order + metadata asserted by execution, evidence recorded); if the runtime is unlisted, its §6.1 acceptance `ADR-###` (event mapping, budget envelope, store primitives) is recorded.
 - [ ] Every handler uses the canonical stack order (§4.1); no handler contains cross-cutting plumbing.
+- [ ] Every custom rule decorator (§4.4) declares its group, records metadata/OpenAPI extensions, maps outcomes to the taxonomy (`pass`/`pending`/`rejected`/`error`), and ships four-outcome + ordering tests; `defer` mode enqueues a dependency-blocked event instead of polling in-request.
 - [ ] Declared budget envelope fits the runtime's current limits (checked date recorded); free tier used where offered, paid tier explicitly recorded otherwise.
 - [ ] Metadata registry accumulates per-method without clobbering; route table and OpenAPI derive from the same registry; CI drift check green.
 - [ ] Fail-closed behavior proven by tests (401/403/429/400/422/404/405 envelope cases, preflight short-circuit, client laziness).

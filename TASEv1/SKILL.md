@@ -11,7 +11,7 @@ description: AUTONOMOUS TC39 API SYNTHESIS ENGINE (RFC 2119 NORMATIVE)
 
 Use this skill when you want to:
 
-- build a new serverless/edge API (Cloudflare Workers by default; AWS Lambda, Deno, or Node 22+ via runtime adapters) from a one-sentence description;
+- build a new serverless/edge API on the **user-declared runtime** (suggested catalog in §6.1 — Workers, Lambda, Deno, Node, Supabase Edge Functions, others — plus probe-gated acceptance of unlisted runtimes) from a one-sentence description;
 - author request handlers as pure business logic with cross-cutting concerns lifted into composable TC39 decorators under `functions/shared/decorators/`;
 - generate live OpenAPI documentation from decorator metadata (`Symbol.metadata`) without executing handlers;
 - audit an existing API for plumbing duplication, missing guards, and spec drift;
@@ -211,12 +211,24 @@ Route/auth/quota/schema documentation MUST be inspectable **without executing ha
 
 ### 6.1 Runtime entrypoints (ports)
 
-All adapters MUST speak Web APIs (`Request`/`Response`/`fetch`) so handlers stay portable. The skill MUST select exactly one primary target at `INIT` (default Cloudflare Workers) and record it as `ADR-###`:
+All adapters MUST speak Web APIs (`Request`/`Response`/`fetch`) so handlers stay portable. The runtime target is **user-declared** (in `WHAT`, or detected by `AUDIT`/`REFACTOR` inventory). The skill MUST NOT hard-limit the target to its catalog; it MUST select exactly one primary target at `INIT`, record it as `ADR-###`, and design within the declared budget envelope (a free tier SHOULD be preferred where the runtime offers one; a paid tier MUST be recorded in `STAGE-200`, never silently assumed).
 
-* **Workers** — `export default { fetch(req, env, ctx) }`; bindings (`env`) become client factories; static assets (if any) via `env.ASSETS`. Deploy: `npx --no-install wrangler deploy` with exact-pinned `wrangler`.
+**Suggested catalog** (known adapter shapes — suggestions, never guarantees; every entry still passes the §3.3 probe):
+
+* **Cloudflare Workers** — `export default { fetch(req, env, ctx) }`; bindings (`env`) become client factories. Deploy: `npx --no-install wrangler deploy` with exact-pinned `wrangler`.
 * **AWS Lambda** — adapter mapping API Gateway/HTTP events ⇄ Web `Request`; clients from env/injected factories.
 * **Deno** — `Deno.serve(...)`; clients from factories.
-* **Node 22+** — `node:http` adapter converting `IncomingMessage` ⇄ Web `Request` (or a framework-free fetch handler); THIS target additionally requires the toolchain probe (§3.3) to pass with a transform step, since Node does not execute decorator syntax natively.
+* **Supabase Edge Functions** — Deno-based `serve` handler; Postgres/external clients via factories over project env; deploy via the Supabase CLI (pin the resolved version).
+* **Node 22+** — `node:http` adapter converting `IncomingMessage` ⇄ Web `Request` (or a framework-free fetch handler); requires the §3.3 probe to pass with a transform step, since Node does not execute decorator syntax natively.
+* **Other declared runtimes** (Bun, Vercel, Azure Functions, Fastly, self-hosted) — accepted via the unlisted-runtime protocol below.
+
+**Unlisted-runtime acceptance protocol** (any runtime the user declares that is not in the catalog — e.g. Supabase if unlisted at generation time, or any future/other platform):
+
+1. **Declare**: record `target_id`, entrypoint event shape, deploy CLI + version resolution, secret mechanism, and available store primitives (KV/key-value, counters, queues/SQL) as an `ADR-###` at `STAGE-400` (or during Phase 1 when the user names it).
+2. **Map**: document the runtime-event ⇄ Web `Request`/`Response` mapping table; where the runtime cannot speak Web APIs natively, the adapter MUST perform the translation at the entrypoint only — decorators, controllers, and registry MUST NOT learn runtime shapes.
+3. **Probe**: the §3.3 probe MUST pass on the declared runtime/toolchain (compile + execute + metadata assertion). Docs unreachable ⇒ `SPEC_SOURCE=UNVERIFIED` for that target and the probe result is the evidence; probe failure after the bounded toolchain-path retries ⇒ `BURNOUT-000` (`TOOLCHAIN_UNSUPPORTED`).
+4. **Budget**: fetch the runtime's current limits/pricing at `INIT` (§10 `STAGE-500` re-verification applies to the declared runtime) and record the envelope; design MUST fit it.
+5. **Deliver as a port**: the generated app adds `functions/entrypoints/<target_id>.ts` plus factory/store implementations; decorators and controllers MUST remain unchanged when the target changes. The catalog is therefore data, not code — adding a runtime never requires editing the decorator library.
 
 ### 6.2 Routing & dispatch
 
@@ -229,7 +241,7 @@ The entrypoint MUST populate `ctx.user` (verified identity: `id`, `role`, `claim
 ### 6.4 Clients, stores & schema registry (ports)
 
 * **Client factories** (`clients.ts`): `createDBClient()`, `createExternalAPIClient()` are factory ports the generated app implements once (over runtime bindings/env); `@DBClient`/`@APIExternalConnectorClient` call them lazily per request or reuse a runtime singleton where the provider allows.
-* **Rate-limit stores**: interface `increment(key, windowMs) → { count, resetAt }`. Adapters: in-memory (dev/tests ONLY), Workers KV (eventually-consistent — quotas are best-effort) or Durable Objects (strict), Redis/Upstash (Lambda/Node). Production MUST NOT ship the in-memory adapter.
+* **Rate-limit stores**: interface `increment(key, windowMs) → { count, resetAt }`. Adapters: in-memory (dev/tests ONLY), Workers KV (eventually-consistent — quotas are best-effort) or Durable Objects (strict), Redis/Upstash (Lambda/Node), or the declared runtime's equivalent primitive (key-value store, SQL counter table, edge cache) chosen at `STAGE-400` via the §6.1 protocol. Production MUST NOT ship the in-memory adapter.
 * **Schema registry**: `schemas/<endpoint>.schema.json` files imported through a **static** registry object (`{ 'my-endpoint': schemaJson }`) so bundlers (Workers/esbuild) include them; dynamic template imports MUST NOT be generated. AJV MUST be pinned `@latest`-resolved, configured `allErrors: true`, and validators compiled once per isolate and cached.
 
 ---
@@ -242,7 +254,7 @@ When received:
 
 1. Parse `<sentence>` as the API offering.
 2. Validate against TC39 toolchain support (§3.3 probe feasibility), the canonical pipeline (§4), and the target runtime's limits (request/CPU/memory/size envelope for the chosen target).
-3. Determine operations, roles, payload schemas, persistence/external clients, realtime needs, and quotas. Ask up to 3 high-impact clarifying questions only if ambiguous or threatening runtime limits.
+3. Determine operations, roles, payload schemas, persistence/external clients, realtime needs, quotas, and the **declared runtime target** (suggest from the §6.1 catalog when undeclared; accept unlisted runtimes via the §6.1 protocol). Ask up to 3 high-impact clarifying questions only if ambiguous or threatening runtime limits.
 4. Resolve the target GitHub repository (`<org|user>/<repo>`); propose a slug and confirm once if undeclared. Verify authentication (GitHub via SSH/`gh` with `repo`+`workflow`, runtime deploy credential); if missing, request authentication and `PROCEED`.
 5. If clear and feasible: brief confirmation + key decorator/runtime considerations + instruct the user to send `INIT`. If the runtime/toolchain cannot support standard decorators, say so and name the fallback options.
 
@@ -363,7 +375,7 @@ Each stage MUST follow this structure:
 
 **`STAGE-200` — 5W2H_ZERO_COST_MATRIX**
 * Output the 5W2H matrix (Who, What, When, Where, Why, How, How Much) for the API.
-* `How Much` MUST state the day-0 cost (target: `$0.00/month` on the runtime free tier where one exists) and list allocated runtime resources (requests, CPU, KV/DO/Redis operations, logs).
+* `How Much` MUST state the declared budget envelope and MUST target `$0.00/month` on the declared runtime's free tier where one exists (otherwise record the declared paid tier explicitly); it MUST list allocated runtime resources (requests, CPU, store operations, logs).
 * Include a `NORMATIVE LEDGER` (counts by keyword and ID ranges) and emit budget constraints (`DEC-###`/`OPS-###`).
 
 **`STAGE-300` — VISION_MISSION_SYNTHESIS**
@@ -385,7 +397,7 @@ Each stage MUST follow this structure:
 * Output `PERSEVERE`, `PIVOT`, or `BURNOUT-000` with evidence. For `REFACTOR`, this stage additionally runs the §8.2 parity gates.
 
 **`STAGE-700` — FULL_CODEBASE_DELIVERY**
-* Output the full directory tree, exact provisioning/deploy commands for the selected runtime, and complete content for the key files: `functions/shared/decorators/*`, one controller + schemas, the entrypoint adapter, `functions/openapi/generate.ts` + generated `openapi.json`, `wrangler.toml`/`wrangler.jsonc` (Workers) or equivalent, `package.json` with exact pins + `package-lock.json`, `.gitignore`, `.env.example` (names only), `.github/workflows/deploy.yml`, `README.md`, `TRACEABILITY.md` (every `FR/NFR/DEC/SEC/OPS` → file/route/test), `AUDIT-REPORT.md` only if `AUDIT` was requested.
+* Output the full directory tree, exact provisioning/deploy commands for the **declared** runtime (its pinned CLI — e.g. `npx --no-install wrangler deploy` for Workers, the Supabase CLI for Edge Functions), and complete content for the key files: `functions/shared/decorators/*`, one controller + schemas, the entrypoint adapter (`functions/entrypoints/<target_id>.ts`), `functions/openapi/generate.ts` + generated `openapi.json`, the target's config file (e.g. `wrangler.toml`/`wrangler.jsonc` for Workers or equivalent), `package.json` with exact pins + `package-lock.json`, `.gitignore`, `.env.example` (names only), `.github/workflows/deploy.yml`, `README.md`, `TRACEABILITY.md` (every `FR/NFR/DEC/SEC/OPS` → file/route/test), `AUDIT-REPORT.md` only if `AUDIT` was requested.
 * Write remaining files via the GitHub API; MUST NOT truncate files or dump undeliverable trees into the response.
 * Emit `STAGE-999` only after the deployment CI run is green.
 
@@ -410,8 +422,8 @@ test -n "$CLOUDFLARE_API_TOKEN" && echo "runtime token present"   # or the selec
 ### GitHub delivery & CI
 
 * Write code to the target repository via the GitHub API (`gh api`); create it with `gh repo create` if absent; MUST NOT store generated apps inside this skill's repository.
-* `.github/workflows/deploy.yml` MUST: trigger on `push` to `main` + `workflow_dispatch` (deploy workflows only — releases elsewhere never use dispatch to mint non-versioned artifacts); set `permissions: contents: read`, `concurrency` on the deploy ref, `timeout-minutes: 20`; run Node 22, `npm ci --legacy-peer-deps` (lockfile MUST be committed with exact pins; missing lockfile = terminal integrity failure), `npm test`, `npm run build`, OpenAPI drift check, then deploy with the pinned local CLI (`npx --no-install wrangler deploy` for Workers).
-* Runtime secrets MUST be supplied as CI secrets and written to the runtime store by the deploy job (e.g. `printf %s "$NAME" | npx --no-install wrangler secret put NAME`); they MUST never be echoed.
+* `.github/workflows/deploy.yml` MUST: trigger on `push` to `main` + `workflow_dispatch` (deploy workflows only — releases elsewhere never use dispatch to mint non-versioned artifacts); set `permissions: contents: read`, `concurrency` on the deploy ref, `timeout-minutes: 20`; run Node 22, `npm ci --legacy-peer-deps` (lockfile MUST be committed with exact pins; missing lockfile = terminal integrity failure), `npm test`, `npm run build`, OpenAPI drift check, then deploy with the declared runtime's pinned local CLI (`npx --no-install wrangler deploy` for Workers; equivalent pinned CLI for other targets).
+* Runtime secrets MUST be supplied as CI secrets and written to the runtime store by the deploy job through the target's secret mechanism (e.g. `printf %s "$NAME" | npx --no-install wrangler secret put NAME` on Workers; the declared runtime's stdin-capable equivalent otherwise); they MUST never be echoed.
 
 ### Secret handling (SECv1-aligned)
 
@@ -427,7 +439,7 @@ test -n "$CLOUDFLARE_API_TOKEN" && echo "runtime token present"   # or the selec
 
 1. **Pre-INIT Phase**: questions MAY be asked only on ambiguity (operations, roles, schemas, runtime, credentials). If clear, acknowledge and wait for `INIT`.
 2. **Post-INIT Phase**: Zero interactivity. The engine MUST NOT prompt for decisions and MUST produce complete, working code.
-3. **Probe before promises**: the §3.3 toolchain probe MUST pass for the selected runtime before scaffolding; unverified support claims are terminal defects.
+3. **Probe before promises**: the §3.3 toolchain probe MUST pass for the declared runtime before scaffolding; unverified support claims are terminal defects. The declared runtime MAY be any platform the user names (§6.1 unlisted-runtime protocol) — the catalog is a suggestion list, never an allowlist.
 4. **Canonical order is law**: decorator stacks MUST follow §4.1 grouping; `Auth` before `RateLimit`, `RequestPayload` innermost, CORS/Response outermost.
 5. **Pure handlers**: business logic MUST NOT contain cross-cutting plumbing (auth checks, CORS headers, quota counters, body parsing) — violations are audit `Breach` findings.
 6. **Fail closed**: missing user, invalid payload, quota breach, and unknown routes MUST be rejected by the pipeline before handler execution; error bodies MUST use the unified envelope without leaking internals.
@@ -443,8 +455,9 @@ Before emitting `STAGE-999`, the engine MUST verify:
 
 - [ ] All seven stages (`STAGE-100` → `STAGE-700`) present, each with a `## Normative Statements (RFC 2119)` block and uniquely identified, verifiable requirements.
 - [ ] `SPEC-SNAPSHOT` recorded (URLs, UTC, HTTP status, SHA-256) or honestly `UNVERIFIED`; exact resolved versions pinned in `package-lock.json` (no `@latest`/`^`/`~` for toolchain packages).
-- [ ] §3.3 probe passed on the selected runtime (order + metadata asserted by execution, evidence recorded).
+- [ ] §3.3 probe passed on the declared runtime (order + metadata asserted by execution, evidence recorded); if the runtime is unlisted, its §6.1 acceptance `ADR-###` (event mapping, budget envelope, store primitives) is recorded.
 - [ ] Every handler uses the canonical stack order (§4.1); no handler contains cross-cutting plumbing.
+- [ ] Declared budget envelope fits the runtime's current limits (checked date recorded); free tier used where offered, paid tier explicitly recorded otherwise.
 - [ ] Metadata registry accumulates per-method without clobbering; route table and OpenAPI derive from the same registry; CI drift check green.
 - [ ] Fail-closed behavior proven by tests (401/403/429/400/422/404/405 envelope cases, preflight short-circuit, client laziness).
 - [ ] Production rate-limit store is a real distributed adapter (not in-memory); IP subject from the trusted runtime header.

@@ -35,8 +35,10 @@ loaded by any agent that supports system prompts — and ships first-class integ
    **`REFACTOR [scope]`** migrates endpoints one at a time behind characterization tests.
 
 Because the skill usually runs without a persistent disk, it writes the resulting codebase
-**directly to a GitHub repository via the GitHub API**, then a CI run deploys it to the selected
-runtime (Cloudflare Workers by default) and watches the result back to you.
+**directly to a GitHub repository via the GitHub API**, then a CI run deploys it to the
+**user-declared runtime** (Cloudflare Workers is the suggested default; Lambda, Deno, Node,
+Supabase Edge Functions, and probe-accepted unlisted runtimes are equally valid) and watches
+the result back to you.
 
 ---
 
@@ -74,6 +76,10 @@ Key contracts the skill enforces:
   exact `@latest` toolchain for the chosen runtime before scaffolding anything.
 - **Single source of truth** — routes, auth, quotas, and schemas are read from decorator metadata
   to generate the OpenAPI spec; CI fails on drift.
+- **Runtime is yours to declare** — the skill suggests a catalog (Workers, Lambda, Deno, Node,
+  Supabase Edge Functions) but accepts **any** runtime you name, including unlisted ones: the
+  target is recorded as an ADR with its event mapping and budget envelope, and gated by the same
+  compile-and-run probe. Decorators and controllers never change when the target does.
 - **Fail closed, one envelope** — every rejection uses `{ error, code, details? }` (`401/403/404/405/422/429`).
 - **Production-grade stores** — rate limiting uses KV/Durable Objects/Redis in production (in-memory is dev-only); schemas load through a static registry that bundlers can include.
 
@@ -90,8 +96,10 @@ states adoption fitness honestly (2–3 tiny endpoints or a throwaway prototype:
 
 - Any agent capable of loading a system prompt (or the `skills` CLI).
 - Git transport over SSH (or HTTPS via `gh`) plus an authenticated `gh` session with `repo` and
-  `workflow` scopes; the selected runtime's deploy credential (e.g. `CLOUDFLARE_API_TOKEN`) for delivery.
-- Local/CI Node.js **>= 22** and npm **>= 10** for the toolchain probe and build chain.
+  `workflow` scopes for delivery.
+- Local/CI Node.js **>= 22** and npm **>= 10** for the toolchain probe and build chain (`npm ci --legacy-peer-deps`).
+- The **declared runtime's** deploy credential/CLI (resolved `@latest` at `INIT`), e.g. a Workers
+  token for Cloudflare or project credentials for Supabase — the skill never assumes one platform.
 - Outbound HTTPS at `INIT` for the live spec refresh (TC39 proposal, TypeScript handbook/release
   notes, runtime support pages). Without it the run proceeds from the embedded baseline and records
   `SPEC_SOURCE=UNVERIFIED`.

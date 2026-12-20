@@ -70,6 +70,14 @@ export class RequestController {
 
 Key contracts the skill enforces:
 
+- **Custom rules are first-class** — projects can add their own precondition decorators (e.g.
+  `@RequiresPayment({ signal: 'payment.completed', onPending: 'defer' })` on an appointment
+  endpoint) under the §4.4 extension protocol: declared pipeline group (after Auth + client
+  injection, before rate limit/payload), recorded OpenAPI metadata, four-outcome taxonomy
+  (`pass` / `pending` → `428` or `202`+deferred blocked event / `rejected` → `409` / `error` →
+  retryable `503`-class), and mandatory mock-context tests per outcome. Rules never poll
+  in-request; deferral hands off to an event-engine dependency edge.
+
 - **Standard TC39 semantics** — TypeScript 5+ with `experimentalDecorators` off, no
   `reflect-metadata`, no parameter decorators; `Symbol.metadata` drives the doc registry.
 - **Probe before promises** — at `INIT` the skill compiles and runs a probe controller on the

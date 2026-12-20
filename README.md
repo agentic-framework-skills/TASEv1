@@ -100,6 +100,26 @@ states adoption fitness honestly (2–3 tiny endpoints or a throwaway prototype:
 
 ---
 
+## Architecture diagram
+
+```text
+ HTTP Request ─▶ entrypoint adapter (declared runtime)
+        │
+        ▼  decorator pipeline (declaration order = execution order)
+ ┌──────────────────────────────────────────────────────────────┐
+ │ 1 @Cors @Response ─▶ 2 @Clients (lazy DI) ─▶                 │
+ │ 3 @Auth ─▶ custom rule decorators ─▶ @RateLimit ─▶          │
+ │ 4 @RequestPayload (AJV) ─▶ handler (pure business logic)     │
+ │        ▲ metadata (Symbol.metadata) feeds OpenAPI generator  │
+ └──────────────────────────────────────────────────────────────┘
+        │
+        ▼
+ Unified envelope { error, code, details? } · 202+deferred event
+ when a custom rule's prerequisite is pending (async bridge)
+```
+
+---
+
 ## Requirements
 
 - Any agent capable of loading a system prompt (or the `skills` CLI).
